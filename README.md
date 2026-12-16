@@ -90,6 +90,26 @@ evaluate(persistence, test)["rel_l2"]  # 0.061 on swe
 For PyTorch, wrap a split in `ssbench.torch_dataset.TorchForecastDataset` (needs
 `pip install -e ".[torch]"`) and call `set_epoch(epoch)` at the start of each epoch.
 
+## Training the U-Net baseline
+
+`scripts/train.py` trains and scores one protocol run (one system, sensor setting, layout
+seed and training seed) and writes `results/<system>/<run>/results.json` with test metrics,
+validation history, cost and hardware. The same command runs on CPU or GPU.
+
+```bash
+pip install -e ".[torch]"
+
+# quick check on a laptop CPU, ~30 s; marked "protocol_run": false
+python scripts/train.py --system swe --epochs 2 --width 8 --max-train 256 --max-eval 64
+
+# protocol run, on a GPU
+python scripts/train.py --system swe --n-sensors 64 --placement clustered --noise 0.05 \
+    --layout-seed 0 --train-seed 0 --epochs 20 --num-workers 4
+```
+
+The full-size model (width 32, 1.9M parameters) trains at about 6 examples/s on a
+4-core laptop CPU, about 2.7 h per epoch, so protocol runs need a GPU.
+
 ## License
 
 MIT

@@ -12,7 +12,8 @@ requires-python = ">=3.9"
 dependencies = ["numpy>=1.23", "h5py>=3.8"]
 
 [project.optional-dependencies]
-torch = ["torch>=2.0"]
+# Intel Macs only get PyTorch up to 2.2, which was built against numpy 1.x
+torch = ["torch>=2.0", "numpy<2; sys_platform == 'darwin' and platform_machine == 'x86_64'"]
 dev = ["pytest>=7"]
 
 [tool.setuptools.packages.find]

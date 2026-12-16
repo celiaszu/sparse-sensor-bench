@@ -41,7 +41,9 @@ from ssbench import SensorConfig, observe
 traj = np.random.default_rng(0).normal(size=(101, 128, 128, 1))  # (T, H, W, C)
 cfg = SensorConfig(n_sensors=64, placement="clustered", noise_level=0.05,
                    availability="forecast_time", seed=0)
-obs = observe(traj, t0=10, lookback=10, horizon=20, cfg=cfg)
+# scale: per-channel noise scale. On real data use the dataset-level value from
+# ssbench.channel_std (see docs/protocol.md); here the synthetic field has std 1.
+obs = observe(traj, t0=10, lookback=10, horizon=20, cfg=cfg, scale=1.0)
 print(obs["coords"].shape, obs["values"].shape)  # (64, 2) (10, 64, 1)
 ```
 

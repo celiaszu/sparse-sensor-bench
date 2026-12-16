@@ -62,7 +62,8 @@ def test_noise_zero_is_identity_and_level_scales():
 
 def test_observe_shapes():
     traj = np.random.default_rng(4).normal(size=(20, 16, 16))
-    out = observe(traj, t0=9, lookback=5, horizon=10, cfg=SensorConfig(n_sensors=30, noise_level=0.05))
+    out = observe(traj, t0=9, lookback=5, horizon=10, cfg=SensorConfig(n_sensors=30, noise_level=0.05),
+                  scale=1.0)
     assert out["values"].shape == (5, 30, 1)
     assert out["times"].max() == 9
     np.testing.assert_array_equal(out["target_times"], np.arange(10, 20))
@@ -72,3 +73,40 @@ def test_observe_rejects_horizon_past_end():
     traj = np.zeros((10, 8, 8))
     with pytest.raises(ValueError):
         observe(traj, t0=5, lookback=2, horizon=5, cfg=SensorConfig())
+
+
+def test_window_respects_first_valid_t():
+    # window 0..4 is fine by default but starts before t=1 when first_valid_t=1
+    np.testing.assert_array_equal(available_times(4, 5, 3, "forecast_time"), np.arange(0, 5))
+    with pytest.raises(ValueError, match="first_valid_t"):
+        available_times(4, 5, 3, "forecast_time", first_valid_t=1)
+    with pytest.raises(ValueError, match="first_valid_t"):
+        available_times(4, 5, 3, "oracle", first_valid_t=1)
+    np.testing.assert_array_equal(available_times(5, 5, 3, "forecast_time", first_valid_t=1),
+                                  np.arange(1, 6))
+    traj = np.zeros((20, 8, 8))
+    with pytest.raises(ValueError, match="first_valid_t"):
+        observe(traj, t0=4, lookback=5, horizon=3, cfg=SensorConfig(), first_valid_t=1)
+
+
+def test_observe_requires_scale_when_noisy():
+    traj = np.zeros((20, 8, 8, 2))
+    with pytest.raises(ValueError, match="scale"):
+        observe(traj, t0=9, lookback=5, horizon=5, cfg=SensorConfig(noise_level=0.05))
+    # noise-free readings need no scale
+    out = observe(traj, t0=9, lookback=5, horizon=5, cfg=SensorConfig(noise_level=0.0))
+    np.testing.assert_array_equal(out["values"], 0.0)
+
+
+def test_noise_uses_given_scale_not_trajectory_spread():
+    # Two trajectories with very different spread get identical noise for the same scale and
+    # seed: the noise depends on the dataset-level scale only.
+    cfg = SensorConfig(n_sensors=400, noise_level=0.1, seed=7)
+    quiet = np.zeros((30, 16, 16, 2))
+    loud = quiet.copy()
+    loud[0] = np.random.default_rng(0).normal(scale=100.0, size=loud[0].shape)  # only in an unused frame
+    scale = np.array([1.0, 3.0])
+    a = observe(quiet, t0=20, lookback=10, horizon=5, cfg=cfg, scale=scale)
+    b = observe(loud, t0=20, lookback=10, horizon=5, cfg=cfg, scale=scale)
+    np.testing.assert_array_equal(a["values"], b["values"])
+    np.testing.assert_allclose(a["values"].std(axis=(0, 1)), 0.1 * scale, rtol=0.05)

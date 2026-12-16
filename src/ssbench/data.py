@@ -8,8 +8,63 @@ Run `python scripts/inspect_h5.py <file>` first to confirm a file's layout.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import Iterable, Sequence
+
 import h5py
 import numpy as np
+
+
+@dataclass(frozen=True)
+class SystemSpec:
+    """Fixed facts about one benchmark system.
+
+    first_valid_t  earliest time index usable in a forecast window or in the noise scale;
+                   1 when the stored initial frame is not a physical state
+    domain         physical (x_min, x_max, y_min, y_max) of the grid; sensor coordinates are
+                   always given in [0, 1]^2 relative to the grid, so this is informational
+    t_range        physical (t_start, t_end) of the stored time axis
+    """
+    file: str
+    channels: tuple[str, ...]
+    first_valid_t: int
+    domain: tuple[float, float, float, float]
+    t_range: tuple[float, float]
+
+
+SYSTEMS: dict[str, SystemSpec] = {
+    # Dam break; t=0 is the physical initial state.
+    "swe": SystemSpec(file="2D_rdb_NA_NA.h5", channels=("h",), first_valid_t=0,
+                      domain=(-2.5, 2.5, -2.5, 2.5), t_range=(0.0, 1.0)),
+    # Initial frame is unit-variance white noise (std ~1.0) that diffusion smooths to
+    # std ~0.1 by t=1, so it is excluded from windows and from the noise scale.
+    "diff_react": SystemSpec(file="2D_diff-react_NA_NA.h5", channels=("u", "v"), first_valid_t=1,
+                             domain=(-1.0, 1.0, -1.0, 1.0), t_range=(0.0, 5.0)),
+}
+
+
+def channel_std(dataset: Sequence[np.ndarray], indices: Iterable[int], first_t: int = 0) -> np.ndarray:
+    """Pooled per-channel standard deviation over trajectories `indices`, time steps >= first_t.
+
+    This is the protocol's noise scale: compute it once on the training trajectories and pass
+    it to every `observe` call, so a given noise level means the same thing for every
+    trajectory. Trajectories are read one at a time; sums are kept in float64.
+    """
+    n = 0
+    s = s2 = None
+    for i in indices:
+        x = np.asarray(dataset[i][first_t:], dtype=np.float64)
+        x = x.reshape(-1, x.shape[-1])
+        if s is None:
+            s = np.zeros(x.shape[1])
+            s2 = np.zeros(x.shape[1])
+        n += x.shape[0]
+        s += x.sum(axis=0)
+        s2 += np.square(x).sum(axis=0)
+    if n == 0:
+        raise ValueError("no data: indices is empty or first_t is past the end of the trajectories")
+    mean = s / n
+    return np.sqrt(np.maximum(s2 / n - mean**2, 0.0))
 
 
 class GroupedTrajectories:

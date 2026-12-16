@@ -94,19 +94,26 @@ def add_noise(values: np.ndarray, level: float, scale, rng: np.random.Generator 
 
 
 # --------------------------------------------------------------------------- time availability
-def available_times(t0: int, lookback: int, horizon: int, availability: str) -> np.ndarray:
+def available_times(t0: int, lookback: int, horizon: int, availability: str,
+                    first_valid_t: int = 0) -> np.ndarray:
     """Time indices at which sensor readings may be used for a forecast issued at t0.
 
     forecast_time  only readings up to and including t0 (what exists when the forecast is made)
     oracle         also readings inside the prediction window t0+1 .. t0+horizon; this matches
                    evaluation settings that draw sensor data from the prediction interval and is
                    kept only as a reference point
+
+    `first_valid_t` is the earliest time index a window may include. Systems whose first
+    frame is not a physical state (e.g. random-noise initial conditions) set it to 1.
     """
     if lookback < 1 or horizon < 1:
         raise ValueError("lookback and horizon must be at least 1")
+    if first_valid_t < 0:
+        raise ValueError("first_valid_t must be >= 0")
     start = t0 - lookback + 1
-    if start < 0:
-        raise ValueError("t0 - lookback + 1 must be >= 0")
+    if start < first_valid_t:
+        raise ValueError(f"window starts at t={start}, before first_valid_t={first_valid_t}; "
+                         f"use t0 >= {first_valid_t + lookback - 1}")
     if availability == "forecast_time":
         return np.arange(start, t0 + 1)
     if availability == "oracle":
@@ -124,7 +131,8 @@ class SensorConfig:
     seed: int = 0
 
 
-def observe(traj: np.ndarray, t0: int, lookback: int, horizon: int, cfg: SensorConfig) -> dict:
+def observe(traj: np.ndarray, t0: int, lookback: int, horizon: int, cfg: SensorConfig,
+            scale=None, first_valid_t: int = 0) -> dict:
     """Simulate sparse sensor readings from one trajectory.
 
     Returns a dict with
@@ -132,7 +140,11 @@ def observe(traj: np.ndarray, t0: int, lookback: int, horizon: int, cfg: SensorC
       times   (k,)          time indices of the readings
       values  (k, n, C)     readings (noisy if cfg.noise_level > 0)
       target_times (horizon,) time indices the forecast must predict
-    The noise scale is the per-channel standard deviation of this trajectory.
+
+    `scale` is the noise scale: a scalar or per-channel array, so the noise standard deviation
+    is `cfg.noise_level * scale`. Under the protocol it is the dataset-level per-channel std
+    from `ssbench.data.channel_std`, the same for every trajectory. It is required when
+    `cfg.noise_level > 0`. `first_valid_t` is passed to `available_times`.
     """
     if traj.ndim == 3:
         traj = traj[..., None]
@@ -142,12 +154,15 @@ def observe(traj: np.ndarray, t0: int, lookback: int, horizon: int, cfg: SensorC
     if t0 + horizon >= T:
         raise ValueError(f"t0 + horizon = {t0 + horizon} is beyond the last time index {T - 1}")
 
+    if cfg.noise_level > 0 and scale is None:
+        raise ValueError("noise_level > 0 needs a noise scale; pass scale= "
+                         "(dataset-level per-channel std from ssbench.data.channel_std)")
+
     rng = np.random.default_rng(cfg.seed)
     coords = place_sensors(cfg.n_sensors, cfg.placement, rng)
-    times = available_times(t0, lookback, horizon, cfg.availability)
+    times = available_times(t0, lookback, horizon, cfg.availability, first_valid_t)
     clean = bilinear_sample(traj[times], coords)
-    scale = traj.std(axis=(0, 1, 2))
-    values = add_noise(clean, cfg.noise_level, scale, rng)
+    values = add_noise(clean, cfg.noise_level, 1.0 if scale is None else scale, rng)
     return {
         "coords": coords,
         "times": times,

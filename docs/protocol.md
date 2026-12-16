@@ -1,4 +1,4 @@
-# Evaluation protocol (draft v0.2)
+# Evaluation protocol (draft v0.3)
 
 This document defines how sensor observations are simulated and how models are compared.
 It will change during Phase 1; changes are recorded in the git history.
@@ -27,6 +27,33 @@ A forecast is issued at time index `t0`. The model receives
 - sparse sensor readings (positions, times, values),
 
 and predicts the gridded field at `t0 + 1 .. t0 + horizon`.
+
+## Forecasting examples (v0.3)
+
+Implemented in `ssbench.forecast`; `load_split(system, split, sensor_cfg)` returns the
+protocol dataset.
+
+| Choice | Setting |
+|---|---|
+| Lookback, horizon | 10, 20 time steps |
+| Splits | by trajectory, 800 / 100 / 100, from a shuffle with seed 0; stored in `splits/<system>.json` |
+| Noise scale | computed on the train split only (`channel_std`, `t ≥ first_valid_t`) and stored in the split file |
+| Forecast times `t0` | train: every valid `t0`; val and test: every 10th, starting at the earliest valid one |
+| Sensor layout | one fixed layout per dataset, set by `SensorConfig.seed`; each of the 3 layout seeds trains and evaluates its own model |
+| Noise draws | train: new draw every epoch (`set_epoch`); val and test: fixed by seed, identical for every model |
+
+A `t0` is valid when `first_valid_t + lookback − 1 ≤ t0 ≤ T − 1 − horizon`. With
+`T = 101` this gives:
+
+| System | Train examples | Val / test examples | Val / test `t0` |
+|---|---|---|---|
+| `swe` | 800 × 72 = 57,600 | 100 × 8 = 800 | 9, 19, …, 79 |
+| `diff_react` | 800 × 71 = 56,800 | 100 × 8 = 800 | 10, 20, …, 80 |
+
+Noise scales from the train split: `swe` 0.1149; `diff_react` 0.1043 (u), 0.0511 (v).
+
+Training on one fixed layout matches a real sensor network, which does not move. Testing
+on layouts a model was not trained on is a separate setting, left for later.
 
 ## Sensor settings
 

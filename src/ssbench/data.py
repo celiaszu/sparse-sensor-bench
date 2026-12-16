@@ -8,6 +8,7 @@ Run `python scripts/inspect_h5.py <file>` first to confirm a file's layout.
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Iterable, Sequence
 
@@ -53,7 +54,8 @@ def channel_std(dataset: Sequence[np.ndarray], indices: Iterable[int], first_t: 
     n = 0
     s = s2 = None
     for i in indices:
-        x = np.asarray(dataset[i][first_t:], dtype=np.float64)
+        x = dataset.read(i, slice(first_t, None)) if hasattr(dataset, "read") else dataset[i][first_t:]
+        x = np.asarray(x, dtype=np.float64)
         x = x.reshape(-1, x.shape[-1])
         if s is None:
             s = np.zeros(x.shape[1])
@@ -67,7 +69,35 @@ def channel_std(dataset: Sequence[np.ndarray], indices: Iterable[int], first_t: 
     return np.sqrt(np.maximum(s2 / n - mean**2, 0.0))
 
 
-class GroupedTrajectories:
+class _LazyH5:
+    """Opens the HDF5 file on first use in each process.
+
+    h5py handles must not be shared across fork, which PyTorch DataLoader workers use, so the
+    handle is reopened when the process id changes.
+    """
+
+    path: str
+
+    @property
+    def _f(self) -> h5py.File:
+        pid = os.getpid()
+        if getattr(self, "_handle", None) is None or self._pid != pid:
+            self._handle = h5py.File(self.path, "r")
+            self._pid = pid
+        return self._handle
+
+    def close(self):
+        if getattr(self, "_handle", None) is not None:
+            self._handle.close()
+            self._handle = None
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["_handle"] = None
+        return state
+
+
+class GroupedTrajectories(_LazyH5):
     """Layout with one HDF5 group per trajectory, each holding a `data` array (T, H, W, C).
 
     Used by PDEBench 2D shallow-water (2D_rdb_NA_NA.h5) and
@@ -75,23 +105,24 @@ class GroupedTrajectories:
     """
 
     def __init__(self, path: str, data_key: str = "data"):
-        self.path = path
+        self.path = str(path)
         self.data_key = data_key
-        self._f = h5py.File(path, "r")
         self.keys = sorted(k for k in self._f.keys() if isinstance(self._f[k], h5py.Group))
+        self.n_times = self._f[self.keys[0]][data_key].shape[0] if self.keys else 0
 
     def __len__(self) -> int:
         return len(self.keys)
 
     def __getitem__(self, i: int) -> np.ndarray:
-        arr = np.asarray(self._f[self.keys[i]][self.data_key], dtype=np.float32)
+        return self.read(i, slice(None))
+
+    def read(self, i: int, times: slice) -> np.ndarray:
+        """Trajectory i restricted to the time steps `times`, as float32 (t, H, W, C)."""
+        arr = np.asarray(self._f[self.keys[i]][self.data_key][times], dtype=np.float32)
         return arr if arr.ndim == 4 else arr[..., None]
 
-    def close(self):
-        self._f.close()
 
-
-class StackedVariables:
+class StackedVariables(_LazyH5):
     """Layout with one array per physical variable, each of shape (N, T, H, W).
 
     Used by PDEBench 2D compressible CFD files (variables such as density, pressure, Vx, Vy).
@@ -99,19 +130,21 @@ class StackedVariables:
     """
 
     def __init__(self, path: str, variables: list[str]):
-        self.path = path
+        self.path = str(path)
         self.variables = list(variables)
-        self._f = h5py.File(path, "r")
         shapes = {v: self._f[v].shape for v in self.variables}
         if len({s for s in shapes.values()}) != 1:
             raise ValueError(f"variables have different shapes: {shapes}")
         self._n = shapes[self.variables[0]][0]
+        self.n_times = shapes[self.variables[0]][1]
 
     def __len__(self) -> int:
         return self._n
 
     def __getitem__(self, i: int) -> np.ndarray:
-        return np.stack([np.asarray(self._f[v][i], dtype=np.float32) for v in self.variables], axis=-1)
+        return self.read(i, slice(None))
 
-    def close(self):
-        self._f.close()
+    def read(self, i: int, times: slice) -> np.ndarray:
+        """Trajectory i restricted to the time steps `times`, as float32 (t, H, W, C)."""
+        return np.stack([np.asarray(self._f[v][i, times], dtype=np.float32) for v in self.variables],
+                        axis=-1)

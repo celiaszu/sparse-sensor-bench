@@ -57,6 +57,26 @@ own download scripts into `data/` (ignored by git), then check a file's layout w
 python scripts/inspect_h5.py data/2D_rdb_NA_NA.h5
 ```
 
+## Forecasting examples
+
+The train/val/test splits and the noise scales are fixed in `splits/<system>.json`
+(created by `scripts/make_splits.py`, committed to git). With the data in `data/`:
+
+```python
+from ssbench import SensorConfig, load_split
+
+cfg = SensorConfig(n_sensors=64, placement="clustered", noise_level=0.05, seed=0)
+train = load_split("swe", "train", cfg)   # 57,600 examples, fresh noise each epoch
+test = load_split("swe", "test", cfg)     # 800 examples, fixed noise
+ex = test[0]
+ex["grid_in"].shape        # (10, 128, 128, 1)  lookback window
+ex["sensor_values"].shape  # (10, 64, 1)        readings up to t0
+ex["target"].shape         # (20, 128, 128, 1)  forecast horizon
+```
+
+For PyTorch, wrap a split in `ssbench.torch_dataset.TorchForecastDataset` (needs
+`pip install -e ".[torch]"`) and call `set_epoch(epoch)` at the start of each epoch.
+
 ## License
 
 MIT

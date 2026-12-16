@@ -102,8 +102,35 @@ These facts are recorded in `ssbench.data.SYSTEMS`.
 
 ## Reporting
 
-- Error: relative L2 on the predicted fields, per system and per sensor setting.
-- Variation: mean and standard deviation over at least 3 training seeds × 3 sensor layouts.
+- Error (`ssbench.metrics`), per system and per sensor setting, on the test split:
+  - **relative L2** (primary): `‖pred − target‖ / ‖target‖` per example and channel over the
+    whole horizon, averaged over channels, then over examples. This is the nRMSE PDEBench
+    reports, so results can be compared with the literature.
+  - **scaled RMSE** (secondary): RMSE divided by the split file's per-channel `noise_scale`,
+    averaged over channels. About 1.0 means no skill on any system.
+  - both metrics **by lead time** (one value per horizon step), since forecast error grows
+    with lead time.
+- Variation: mean and standard deviation (ddof = 1) over at least 3 training seeds × 3 sensor
+  layouts, with the spread across layouts and across seeds also reported
+  (`summarize_runs`).
+
+### Why two error metrics (v0.3)
+
+Relative L2 divides by the size of the whole field, mean included. Shallow-water height has
+mean ≈ 1.03 and std ≈ 0.13 on the test split, so even a forecast with no skill scores about 0.1,
+and every model falls between 0 and roughly 0.1. Diffusion–reaction fields have mean ≈ 0, so
+there the same metric runs from 0 to about 1. Scaled RMSE ignores the mean and puts both
+systems on the same scale. Reference values on the test splits (no sensors used):
+
+| System | Predictor | Relative L2 (lead 1 / lead 20) | Scaled RMSE |
+|---|---|---|---|
+| `swe` | persistence (repeat last frame) | 0.061 (0.007 / 0.091) | 0.55 |
+| `swe` | constant training mean | 0.097 (0.101 / 0.094) | 0.88 |
+| `diff_react` | persistence | 0.267 (0.030 / 0.372) | 0.23 |
+| `diff_react` | constant training mean | 0.989 (1.051 / 0.955) | 0.95 |
+
+The constant mean was estimated from a subsample of training examples. A model is useful
+only if it beats persistence.
 - Cost: parameter count, median and 90th-percentile inference latency, peak GPU memory,
   with the hardware stated.
 - Resolution: evaluation at the training resolution and at least one unseen resolution.

@@ -74,6 +74,19 @@ ex["sensor_values"].shape  # (10, 64, 1)        readings up to t0
 ex["target"].shape         # (20, 128, 128, 1)  forecast horizon
 ```
 
+Score any predictor with `ssbench.metrics.evaluate`, which reports relative L2 (primary)
+and scaled RMSE, overall and by lead time:
+
+```python
+import numpy as np
+from ssbench import evaluate
+
+def persistence(batch):  # repeat the last observed frame
+    return np.repeat(batch["grid_in"][:, -1:], batch["target"].shape[1], axis=1)
+
+evaluate(persistence, test)["rel_l2"]  # 0.061 on swe
+```
+
 For PyTorch, wrap a split in `ssbench.torch_dataset.TorchForecastDataset` (needs
 `pip install -e ".[torch]"`) and call `set_epoch(epoch)` at the start of each epoch.
 

@@ -69,7 +69,7 @@ cfg = SensorConfig(n_sensors=64, placement="clustered", noise_level=0.05, seed=0
 train = load_split("swe", "train", cfg)   # 57,600 examples, fresh noise each epoch
 test = load_split("swe", "test", cfg)     # 800 examples, fixed noise
 ex = test[0]
-ex["grid_in"].shape        # (10, 128, 128, 1)  lookback window
+ex["grid_in"].shape        # (10, 32, 32, 1)    lookback window, coarse grid (4 x 4 block averages)
 ex["sensor_values"].shape  # (10, 64, 1)        readings up to t0
 ex["target"].shape         # (20, 128, 128, 1)  forecast horizon
 ```
@@ -80,11 +80,13 @@ and scaled RMSE, overall and by lead time:
 ```python
 import numpy as np
 from ssbench import evaluate
+from ssbench.forecast import upsample
 
-def persistence(batch):  # repeat the last observed frame
-    return np.repeat(batch["grid_in"][:, -1:], batch["target"].shape[1], axis=1)
+def persistence(batch):  # repeat the last observed frame, upsampled to the target grid
+    last = upsample(batch["grid_in"][:, -1:], test.grid_factor)
+    return np.repeat(last, batch["target"].shape[1], axis=1)
 
-evaluate(persistence, test)["rel_l2"]  # 0.061 on swe
+evaluate(persistence, test)["rel_l2"]  # 0.055 on swe
 ```
 
 For PyTorch, wrap a split in `ssbench.torch_dataset.TorchForecastDataset` (needs

@@ -1,4 +1,4 @@
-# Evaluation protocol (draft v0.3)
+# Evaluation protocol (draft v0.4)
 
 This document defines how sensor observations are simulated and how models are compared.
 It will change during Phase 1; changes are recorded in the git history.
@@ -23,10 +23,11 @@ This benchmark makes each of these conditions an explicit, controlled setting.
 
 A forecast is issued at time index `t0`. The model receives
 
-- the gridded field over a lookback window `t0 - lookback + 1 .. t0`, and
-- sparse sensor readings (positions, times, values),
+- a **coarse** gridded field over a lookback window `t0 - lookback + 1 .. t0`, standing in for
+  a low-resolution simulation, and
+- sparse sensor readings of the true fine field (positions, times, values),
 
-and predicts the gridded field at `t0 + 1 .. t0 + horizon`.
+and predicts the fine gridded field at `t0 + 1 .. t0 + horizon`.
 
 ## Forecasting examples (v0.3)
 
@@ -36,6 +37,7 @@ protocol dataset.
 | Choice | Setting |
 |---|---|
 | Lookback, horizon | 10, 20 time steps |
+| Grid input | coarse: block averages over 4 × 4 cells (128 × 128 → 32 × 32), `grid_factor = 4`; target and sensors at full resolution |
 | Splits | by trajectory, 800 / 100 / 100, from a shuffle with seed 0; stored in `splits/<system>.json` |
 | Noise scale | computed on the train split only (`channel_std`, `t ≥ first_valid_t`) and stored in the split file |
 | Forecast times `t0` | train: every valid `t0`; val and test: every 10th, starting at the earliest valid one |
@@ -54,6 +56,33 @@ Noise scales from the train split: `swe` 0.1149; `diff_react` 0.1043 (u), 0.0511
 
 Training on one fixed layout matches a real sensor network, which does not move. Testing
 on layouts a model was not trained on is a separate setting, left for later.
+
+### Why the grid input is coarse (v0.4)
+
+Up to v0.3 the model received the exact field over the lookback window, and in the
+`forecast_time` setting the sensor readings were noisy samples of those same frames. Sensors
+then carried no information the grid lacked, so the benchmark could not show whether a
+method uses them. Operational forecasting has the opposite situation: an imperfect,
+low-resolution model state corrected by accurate point observations.
+
+From v0.4 the grid input is the block average of the true field over `grid_factor × grid_factor`
+cells (`ssbench.forecast.coarsen`), as a coarse simulation would represent it, while sensors
+read the true fine field. Models upsample the grid themselves; `ssbench.forecast.upsample`
+gives the standard bilinear version. `grid_factor = 1` (exact grid) is kept as a reference
+only, like `oracle`, to show how much the coarse grid costs.
+
+Detail lost by the coarse grid, measured as the error of the upsampled coarse field against
+the true field at the same time (test split):
+
+| System | `grid_factor` 4: relative L2 / scaled RMSE | `grid_factor` 8 |
+|---|---|---|
+| `swe` | 0.017 / 0.15 | 0.030 / 0.27 |
+| `diff_react` | 0.212 / 0.12 | 0.487 / 0.28 |
+
+Factor 4 leaves sub-grid detail for sensors to recover while keeping the task a forecast;
+at factor 8, diffusion–reaction becomes mostly reconstruction. Whether 64 sensors give a
+measurable gain at factor 4 is to be checked in the first GPU runs, by comparing models
+with and without sensors (`--no-sensors`).
 
 ## Sensor settings
 
@@ -113,6 +142,9 @@ These facts are recorded in `ssbench.data.SYSTEMS`.
 - Variation: mean and standard deviation (ddof = 1) over at least 3 training seeds × 3 sensor
   layouts, with the spread across layouts and across seeds also reported
   (`summarize_runs`).
+- Cost: parameter count, median and 90th-percentile inference latency, peak GPU memory,
+  with the hardware stated.
+- Resolution: evaluation at the training resolution and at least one unseen resolution.
 
 ### Why two error metrics (v0.3)
 
@@ -120,7 +152,8 @@ Relative L2 divides by the size of the whole field, mean included. Shallow-water
 mean ≈ 1.03 and std ≈ 0.13 on the test split, so even a forecast with no skill scores about 0.1,
 and every model falls between 0 and roughly 0.1. Diffusion–reaction fields have mean ≈ 0, so
 there the same metric runs from 0 to about 1. Scaled RMSE ignores the mean and puts both
-systems on the same scale. Reference values on the test splits (no sensors used):
+systems on the same scale. Reference values on the test splits with the exact grid input
+(`grid_factor` 1, v0.3; no sensors used):
 
 | System | Predictor | Relative L2 (lead 1 / lead 20) | Scaled RMSE |
 |---|---|---|---|
@@ -131,6 +164,17 @@ systems on the same scale. Reference values on the test splits (no sensors used)
 
 The constant mean was estimated from a subsample of training examples. A model is useful
 only if it beats persistence.
-- Cost: parameter count, median and 90th-percentile inference latency, peak GPU memory,
-  with the hardware stated.
-- Resolution: evaluation at the training resolution and at least one unseen resolution.
+
+Persistence repeats the last lookback frame; under v0.4 that frame is coarse, so it is
+upsampled bilinearly first. Reference values with the protocol's coarse grid input:
+
+| System | Predictor | Relative L2 (lead 1) | Scaled RMSE |
+|---|---|---|---|
+| `swe` | persistence, `grid_factor` 4 | 0.055 (0.017) | 0.50 |
+| `diff_react` | persistence, `grid_factor` 4 | 0.316 (0.162) | 0.28 |
+
+For shallow water, coarse-grid persistence scores *better* over the full horizon than
+exact-grid persistence (0.055 vs 0.061), although it is worse at lead 1 (0.017 vs 0.007).
+A smooth forecast is penalized less at long lead times than a sharp one with features in the
+wrong place, which is a property of L2 metrics. Compare models at each lead time, not only
+on the horizon average.

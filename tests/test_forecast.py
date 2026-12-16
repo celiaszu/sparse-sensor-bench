@@ -159,3 +159,42 @@ def test_torch_wrapper():
     assert batch["grid_in"].shape == (4, 5, 9, 11, 2)
     assert batch["sensor_values"].shape == (4, 5, 8, 2)
     assert batch["t0"].shape == (4,)
+
+
+# ------------------------------------------------------------------ coarse grid
+from ssbench.forecast import coarsen, upsample  # noqa: E402
+
+
+def test_coarsen_is_block_average():
+    f = np.arange(2 * 8 * 12 * 2, dtype=np.float32).reshape(2, 8, 12, 2)
+    c = coarsen(f, 4)
+    assert c.shape == (2, 2, 3, 2)
+    np.testing.assert_allclose(c[1, 1, 2, 0], f[1, 4:8, 8:12, 0].mean())
+    assert coarsen(f, 1) is f
+    with pytest.raises(ValueError, match="divisible"):
+        coarsen(f, 5)
+
+
+def test_upsample_of_coarsened_linear_field_is_exact_away_from_edges():
+    H = W = 32
+    y = np.arange(H)[:, None, None]
+    x = np.arange(W)[None, :, None]
+    f = (0.3 * x + 0.7 * y + 1.0).astype(np.float64)
+    up = upsample(coarsen(f, 4), 4)
+    assert up.shape == f.shape
+    np.testing.assert_allclose(up[2:-2, 2:-2], f[2:-2, 2:-2], atol=1e-12)
+
+
+def test_dataset_coarse_grid_input_full_resolution_target():
+    trajs = make_trajs(H=12, W=8)
+    ds = ForecastDataset(list(trajs), [0, 3], sensor_cfg=SensorConfig(n_sensors=5), lookback=5, horizon=7,
+                         grid_factor=4)
+    ex = ds[2]
+    i, t0 = ex["traj_index"], ex["t0"]
+    assert ex["grid_in"].shape == (5, 3, 2, 2)
+    assert ex["target"].shape == (7, 12, 8, 2)
+    np.testing.assert_allclose(ex["grid_in"], coarsen(trajs[i][t0 - 4:t0 + 1], 4), rtol=1e-6)
+    # sensors still read the fine field
+    exact = ForecastDataset(list(trajs), [0, 3], sensor_cfg=SensorConfig(n_sensors=5), lookback=5, horizon=7)
+    np.testing.assert_array_equal(ex["sensor_values"], exact[2]["sensor_values"])
+    assert ds.describe()["grid_factor"] == 4

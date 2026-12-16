@@ -22,7 +22,7 @@ from torch.utils.data import DataLoader, Subset
 
 from .baselines.unet import UNetForecaster
 from .cost import count_parameters, time_inference
-from .forecast import HORIZON, LOOKBACK, load_split
+from .forecast import GRID_FACTOR, HORIZON, LOOKBACK, load_split
 from .metrics import ErrorAccumulator
 from .sensors import SensorConfig
 from .torch_dataset import TorchForecastDataset
@@ -34,6 +34,7 @@ class RunConfig:
     sensors: SensorConfig = field(default_factory=SensorConfig)
     train_seed: int = 0
     use_sensors: bool = True
+    grid_factor: int = GRID_FACTOR  # 1 = exact grid input (reference only)
     width: int = 32
     depth: int = 3
     epochs: int = 20
@@ -101,7 +102,8 @@ def run(cfg: RunConfig, log=print) -> dict:
     device = pick_device(cfg.device)
 
     splits = {s: load_split(cfg.system, s, cfg.sensors, data_dir=cfg.data_dir, split_dir=cfg.split_dir,
-                            lookback=cfg.lookback, horizon=cfg.horizon) for s in ("train", "val", "test")}
+                            lookback=cfg.lookback, horizon=cfg.horizon, grid_factor=cfg.grid_factor)
+              for s in ("train", "val", "test")}
     train_base, scale = splits["train"], splits["train"].scale
     train_ds = TorchForecastDataset(train_base)
     loaders = {
@@ -116,7 +118,7 @@ def run(cfg: RunConfig, log=print) -> dict:
     ex = train_base[0]
     model = UNetForecaster(cfg.lookback, cfg.horizon, ex["target"].shape[-1], scale,
                            n_sensor_times=len(ex["sensor_times"]), use_sensors=cfg.use_sensors,
-                           width=cfg.width, depth=cfg.depth).to(device)
+                           width=cfg.width, depth=cfg.depth, grid_factor=cfg.grid_factor).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     steps = cfg.epochs * len(loaders["train"])
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=cfg.lr, total_steps=max(steps, 1), pct_start=0.1)
@@ -161,7 +163,8 @@ def run(cfg: RunConfig, log=print) -> dict:
         "system": cfg.system,
         "train_seed": cfg.train_seed,
         "layout_seed": cfg.sensors.seed,
-        "protocol_run": not limited,
+        "grid_factor": cfg.grid_factor,
+        "protocol_run": not limited and cfg.grid_factor == GRID_FACTOR,
         "rel_l2": test["rel_l2"],
         "scaled_rmse": test["scaled_rmse"],
         "test": test,

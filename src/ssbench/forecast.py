@@ -2,7 +2,8 @@
 
 One example is a forecast issued at time index t0 for one trajectory:
 
-  grid_in        (lookback, H, W, C)  gridded field at t0 - lookback + 1 .. t0
+  grid_in        (lookback, H/f, W/f, C)  coarse gridded field at t0 - lookback + 1 .. t0
+                                     (f = grid_factor; block averages of the true field)
   sensor_coords  (n, 2)               sensor (x, y) positions in [0, 1]^2 (fixed per dataset)
   sensor_times   (k,)                 time indices of the readings (absolute)
   sensor_values  (k, n, C)            sensor readings, noisy if the noise level is > 0
@@ -14,6 +15,9 @@ Protocol choices (docs/protocol.md, "Forecasting examples"):
 
 * splits are by trajectory, fixed by a seeded shuffle and stored in splits/<system>.json
   together with the training-split noise scale;
+* the grid input is coarse: each cell is the average of a grid_factor x grid_factor block of
+  the true field (default 4, so 128 x 128 -> 32 x 32), while the target and the sensors use
+  the true fine field; grid_factor = 1 (exact grid) is kept as a reference only;
 * one sensor layout per dataset, from `SensorConfig.seed`;
 * training uses every valid t0; validation and test use every `EVAL_T0_STRIDE`-th one;
 * training draws fresh noise each epoch (call `set_epoch`); validation and test noise is
@@ -32,6 +36,7 @@ from .data import SYSTEMS, GroupedTrajectories, channel_std
 from .sensors import SensorConfig, add_noise, available_times, bilinear_sample, place_sensors
 
 LOOKBACK = 10
+GRID_FACTOR = 4
 HORIZON = 20
 EVAL_T0_STRIDE = 10
 SPLIT_FRACTIONS = (0.8, 0.1, 0.1)
@@ -97,6 +102,42 @@ def create_split_file(system: str, data_dir, out_path, seed: int = SPLIT_SEED) -
     return read_split_file(out_path)
 
 
+# --------------------------------------------------------------------------- coarse grid
+def coarsen(field: np.ndarray, factor: int) -> np.ndarray:
+    """Block-average (..., H, W, C) over factor x factor cells -> (..., H/factor, W/factor, C)."""
+    if factor == 1:
+        return field
+    H, W = field.shape[-3], field.shape[-2]
+    if factor < 1 or H % factor or W % factor:
+        raise ValueError(f"grid {H}x{W} is not divisible by grid_factor={factor}")
+    lead = field.shape[:-3]
+    blocks = field.reshape(*lead, H // factor, factor, W // factor, factor, field.shape[-1])
+    return blocks.mean(axis=(-4, -2), dtype=np.float64).astype(field.dtype)
+
+
+def _linear_up_axis(a: np.ndarray, factor: int, axis: int) -> np.ndarray:
+    n = a.shape[axis]
+    # fine index x maps to coarse coordinate (x + 0.5) / factor - 0.5 (cell-centre alignment)
+    src = (np.arange(n * factor) + 0.5) / factor - 0.5
+    src = np.clip(src, 0, n - 1)
+    lo = np.floor(src).astype(int)
+    hi = np.minimum(lo + 1, n - 1)
+    w = (src - lo).astype(a.dtype)
+    shape = [1] * a.ndim
+    shape[axis] = -1
+    w = w.reshape(shape)
+    return np.take(a, lo, axis=axis) * (1 - w) + np.take(a, hi, axis=axis) * w
+
+
+def upsample(field: np.ndarray, factor: int) -> np.ndarray:
+    """Bilinear upsampling of a coarse (..., h, w, C) grid by `factor`, aligned on cell
+    centres, the inverse layout of `coarsen`. Matches torch interpolate(mode="bilinear",
+    align_corners=False)."""
+    if factor == 1:
+        return field
+    return _linear_up_axis(_linear_up_axis(field, factor, field.ndim - 3), factor, field.ndim - 2)
+
+
 # --------------------------------------------------------------------------- dataset
 def valid_t0s(n_times: int, lookback: int, horizon: int, first_valid_t: int = 0, stride: int = 1) -> np.ndarray:
     """Forecast times whose lookback window starts at or after first_valid_t and whose
@@ -120,12 +161,13 @@ class ForecastDataset:
     fresh_noise    True for training: noise changes with `set_epoch`. False for evaluation:
                    noise depends only on the example, so it is identical in every run
     noise_seed     base seed for the noise; defaults to sensor_cfg.seed
+    grid_factor    coarsening of the grid input (1 = exact grid)
     """
 
     def __init__(self, trajectories, indices: Sequence[int], *, sensor_cfg: SensorConfig,
                  scale=None, lookback: int = LOOKBACK, horizon: int = HORIZON,
                  first_valid_t: int = 0, t0_stride: int = 1, fresh_noise: bool = False,
-                 noise_seed: int | None = None):
+                 noise_seed: int | None = None, grid_factor: int = 1):
         if sensor_cfg.noise_level > 0 and scale is None:
             raise ValueError("noise_level > 0 needs a noise scale (the split file's noise_scale)")
         self.trajectories = trajectories
@@ -139,6 +181,9 @@ class ForecastDataset:
         self.fresh_noise = fresh_noise
         self.noise_seed = sensor_cfg.seed if noise_seed is None else noise_seed
         self.epoch = 0
+        if grid_factor < 1:
+            raise ValueError("grid_factor must be >= 1")
+        self.grid_factor = int(grid_factor)
 
         n_times = getattr(trajectories, "n_times", None)
         if n_times is None:
@@ -188,7 +233,7 @@ class ForecastDataset:
             values = clean
 
         return {
-            "grid_in": window[:self.lookback],
+            "grid_in": coarsen(window[:self.lookback], self.grid_factor),
             "sensor_coords": self.coords.astype(np.float32),
             "sensor_times": times,
             "sensor_values": values,
@@ -202,6 +247,7 @@ class ForecastDataset:
         return {
             "n_examples": len(self), "n_trajectories": len(self.indices), "t0s": self.t0s.tolist(),
             "lookback": self.lookback, "horizon": self.horizon, "first_valid_t": self.first_valid_t,
+            "grid_factor": self.grid_factor,
             "fresh_noise": self.fresh_noise, "noise_seed": self.noise_seed,
             "noise_scale": None if self.scale is None else self.scale.tolist(),
             "sensor_cfg": asdict(self.cfg),
@@ -210,7 +256,7 @@ class ForecastDataset:
 
 def load_split(system: str, split: str, sensor_cfg: SensorConfig, data_dir="data",
                split_dir="splits", lookback: int = LOOKBACK, horizon: int = HORIZON,
-               eval_t0_stride: int = EVAL_T0_STRIDE) -> ForecastDataset:
+               eval_t0_stride: int = EVAL_T0_STRIDE, grid_factor: int = GRID_FACTOR) -> ForecastDataset:
     """The protocol dataset for one split of one system, read from data_dir and the split file."""
     if split not in SPLITS:
         raise ValueError(f"unknown split {split!r}; choose from {SPLITS}")
@@ -226,4 +272,5 @@ def load_split(system: str, split: str, sensor_cfg: SensorConfig, data_dir="data
     train = split == "train"
     return ForecastDataset(reader, doc[split], sensor_cfg=sensor_cfg, scale=doc["noise_scale"],
                            lookback=lookback, horizon=horizon, first_valid_t=spec.first_valid_t,
-                           t0_stride=1 if train else eval_t0_stride, fresh_noise=train)
+                           t0_stride=1 if train else eval_t0_stride, fresh_noise=train,
+                           grid_factor=grid_factor)

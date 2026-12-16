@@ -1,8 +1,9 @@
 """U-Net forecasting baseline. Needs PyTorch.
 
-Input: the lookback frames (and optionally the sensor readings drawn onto the grid) stacked
-as image channels. Output: all horizon frames at once, predicted as changes from the last
-observed frame, which keeps the network from having to reproduce the field's mean level.
+Input: the lookback frames, upsampled from the coarse grid to the target resolution (and
+optionally the sensor readings drawn onto the fine grid), stacked as image channels. Output:
+all horizon frames at once, predicted as changes from the upsampled last observed frame, which
+keeps the network from having to reproduce the field's mean level.
 
 Normalization uses each example's mean over the lookback window and the dataset-level
 per-channel scale from the split file, so the network sees values of order 1 on every system.
@@ -74,25 +75,31 @@ class UNetForecaster(nn.Module):
     """Wraps UNet2d with normalization, optional sensor channels and the residual output.
 
     forward(batch) takes the tensors of a ForecastDataset batch and returns the forecast
-    with the shape of batch["target"]: (B, horizon, H, W, C).
+    at grid_factor times the resolution of batch["grid_in"]: (B, horizon, H, W, C).
     """
 
     def __init__(self, lookback: int, horizon: int, channels: int, scale, n_sensor_times: int = 0,
-                 use_sensors: bool = False, width: int = 32, depth: int = 3):
+                 use_sensors: bool = False, width: int = 32, depth: int = 3, grid_factor: int = 1):
         super().__init__()
         self.lookback, self.horizon, self.channels = lookback, horizon, channels
         self.use_sensors = use_sensors
+        self.grid_factor = grid_factor
         in_ch = lookback * channels + (n_sensor_times * channels + 1 if use_sensors else 0)
         self.net = UNet2d(in_ch, horizon * channels, width=width, depth=depth)
         self.register_buffer("scale", torch.as_tensor(scale, dtype=torch.float32).reshape(channels))
 
     def forward(self, batch: dict) -> torch.Tensor:
-        g = batch["grid_in"]  # (B, L, H, W, C)
-        B, L, H, W, C = g.shape
+        g = batch["grid_in"]  # (B, L, h, w, C), coarse
+        B, L, h, w, C = g.shape
+        H, W = h * self.grid_factor, w * self.grid_factor
         mu = g.mean(dim=(1, 2, 3), keepdim=True)  # per example and channel
-        x = ((g - mu) / self.scale).permute(0, 1, 4, 2, 3).reshape(B, L * C, H, W)
+        x = ((g - mu) / self.scale).permute(0, 1, 4, 2, 3).reshape(B, L * C, h, w)
+        if self.grid_factor > 1:
+            x = F.interpolate(x, size=(H, W), mode="bilinear", align_corners=False)
+        last = x[:, (L - 1) * C:]  # upsampled last frame, normalized: (B, C, H, W)
         if self.use_sensors:
             sv = (batch["sensor_values"] - mu[:, :, 0]) / self.scale  # (B, k, n, C)
             x = torch.cat([x, rasterize_sensors(batch["sensor_coords"], sv, H, W)], dim=1)
-        delta = self.net(x).reshape(B, self.horizon, C, H, W).permute(0, 1, 3, 4, 2)
-        return g[:, -1:] + delta * self.scale
+        delta = self.net(x).reshape(B, self.horizon, C, H, W)
+        out = (last[:, None] + delta).permute(0, 1, 3, 4, 2)  # (B, horizon, H, W, C)
+        return mu + out * self.scale
